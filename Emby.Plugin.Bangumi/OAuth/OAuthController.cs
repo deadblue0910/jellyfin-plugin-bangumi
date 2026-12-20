@@ -1,6 +1,4 @@
 ﻿using System;
-using System.Collections.Generic;
-using System.IO;
 using System.Net;
 using System.Net.Http;
 using System.Text;
@@ -8,14 +6,14 @@ using System.Text.Json;
 using System.Threading.Tasks;
 using MediaBrowser.Common.Extensions;
 using MediaBrowser.Controller.Net;
-using MediaBrowser.Model.Logging;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Model.Services;
-using HttpRequestOptions = MediaBrowser.Common.Net.HttpRequestOptions;
 
 namespace Jellyfin.Plugin.Bangumi.OAuth;
 
 public class AuthState
 {
+    public bool applicationChanged { get; set; }
     public object? id { get; set; }
     public object? effective { get; set; }
     public object? expire { get; set; }
@@ -39,28 +37,34 @@ public class DeAuth : IReturnVoid
 {
 }
 
-[Route("/Bangumi/Redirect", "GET")]
-public class Redirect : IReturnVoid
+[Route("/Bangumi/OAuth/Authorization", "POST")]
+public class CreateAuthorization : IReturn<object>
 {
     public string prefix { get; set; } = string.Empty;
-    public string user { get; set; } = string.Empty;
+}
+
+[Route("/Bangumi/OAuth/Complete", "POST")]
+public class CompleteAuthorization : IReturnVoid
+{
+    public string code { get; set; } = string.Empty;
+    public string state { get; set; } = string.Empty;
 }
 
 [Route("/Bangumi/OAuth", "GET")]
 public class OAuth : IReturnVoid
 {
     public string code { get; set; } = string.Empty;
-    public string user { get; set; } = string.Empty;
+    public string state { get; set; } = string.Empty;
 }
 
-[Unauthenticated]
-public class OAuthController(BangumiApi api, OAuthStore store, ILogger log, ISessionContext sessionContext)
+[Authenticated]
+public class OAuthController(BangumiApi api, OAuthStore store, ISessionContext sessionContext)
     : IService, IRequiresRequest
 {
     protected internal const string ApplicationId = "bgm16185f43c213d11c9";
     protected internal const string ApplicationSecret = "1b28040afd28882aecf23dcdd86be9f7";
 
-    private static string? _oAuthPath;
+    internal static readonly OAuthAuthorizationStore Authorizations = new();
 
     public IRequest Request { get; set; } = null!;
 
@@ -82,6 +86,7 @@ public class OAuthController(BangumiApi api, OAuthStore store, ILogger log, ISes
 
         return new AuthState
         {
+            applicationChanged = store.Applications.Resolve(info.OAuthClientId, info.OAuthRedirectUri) == null,
             id = info.UserId,
             effective = info.EffectiveTime,
             expire = info.ExpireTime,
@@ -96,7 +101,7 @@ public class OAuthController(BangumiApi api, OAuthStore store, ILogger log, ISes
         var user = await Task.Run(() => sessionContext.GetUser(Request)) ?? throw new ResourceNotFoundException();
         store.Load();
         var info = store.Get(user.Id) ?? throw new ResourceNotFoundException();
-        await info.Refresh(api.GetHttpClient());
+        await info.Refresh(api.GetHttpClient(), store.Applications);
         await info.GetProfile(api);
         store.Save();
     }
@@ -109,15 +114,49 @@ public class OAuthController(BangumiApi api, OAuthStore store, ILogger log, ISes
         store.Save();
     }
 
-    public void Get(Redirect redirect)
+    public object Post(CreateAuthorization request)
     {
-        _oAuthPath = $"{redirect.prefix}/Bangumi/OAuth";
-        var redirectUri = Uri.EscapeDataString($"{_oAuthPath}?user={redirect.user}");
-        var url = $"{BangumiApi.BaseWebsiteUrl}/oauth/authorize?client_id={ApplicationId}&redirect_uri={redirectUri}&response_type=code";
-        Request.Response.Redirect(url);
+        var user = sessionContext.GetUser(Request) ?? throw new UnauthorizedAccessException();
+        var app = store.Applications.Read() ?? OAuthApplication.BuiltIn;
+        var launch = app.Authorize(Authorizations, user.Id, request.prefix);
+        return new { url = launch.Url, state = launch.State, callbackUrl = launch.CallbackUrl, relay = launch.Relay };
     }
 
-    public async Task MakeHtmlResp(string content)
+    public async Task Post(CompleteAuthorization request)
+    {
+        var user = sessionContext.GetUser(Request) ?? throw new UnauthorizedAccessException();
+        if (string.IsNullOrWhiteSpace(request.code) || string.IsNullOrWhiteSpace(request.state))
+            throw new ArgumentException("缺少授权结果。");
+        var authorization = Authorizations.ConsumeRelay(request.state, user.Id)
+            ?? throw new ArgumentException("授权会话已失效，请重新授权。");
+        var error = await ExchangeAuthorization(api, store, authorization, request.code);
+        if (error != null) throw new ArgumentException(error);
+    }
+
+    internal static async Task<string?> ExchangeAuthorization(BangumiApi api, OAuthStore store, OAuthAuthorization authorization, string code)
+    {
+        var app = store.Applications.Resolve(authorization.ClientId, authorization.CallbackUrl);
+        if (app == null) return "授权应用已更改，请重新授权。";
+        try
+        {
+            var result = await app.ExchangeCode(api.GetHttpClient(), authorization, code);
+            await result.GetProfile(api);
+            store.Load();
+            store.Set(authorization.UserId, result);
+            store.Save();
+            return null;
+        }
+        catch (HttpRequestException) { return "Bangumi 拒绝了授权码请求。"; }
+        catch (JsonException) { return "Bangumi 返回了无效的授权响应。"; }
+    }
+}
+
+[Unauthenticated]
+public class OAuthCallbackController(BangumiApi api, OAuthStore store, IUserManager userManager) : IService, IRequiresRequest
+{
+    public IRequest Request { get; set; } = null!;
+
+    private async Task MakeHtmlResp(string content)
     {
         var response = Request.Response;
         response.ContentType = "text/html";
@@ -131,53 +170,20 @@ public class OAuthController(BangumiApi api, OAuthStore store, ILogger log, ISes
 
     public async Task Get(OAuth oAuth)
     {
-        var urlPrefix = _oAuthPath;
-        if (urlPrefix == null)
+        var authorization = string.IsNullOrWhiteSpace(oAuth.code) ? null : OAuthController.Authorizations.Consume(oAuth.state);
+        if (authorization == null || userManager.GetUserById(authorization.UserId) == null)
         {
-            await MakeHtmlResp("Please reopen the authorization page");
+            await MakeHtmlResp("授权会话已失效，请重新授权。");
+            return;
+        }
+        var error = await OAuthController.ExchangeAuthorization(api, store, authorization, oAuth.code);
+        if (error != null)
+        {
+            await MakeHtmlResp(error);
             return;
         }
 
-        var formData = new FormUrlEncodedContent([
-            new KeyValuePair<string, string>("grant_type", "authorization_code"),
-            new KeyValuePair<string, string>("client_id", ApplicationId),
-            new KeyValuePair<string, string>("client_secret", ApplicationSecret),
-            new KeyValuePair<string, string>("code", oAuth.code),
-            new KeyValuePair<string, string>("redirect_uri", $"{urlPrefix}?user={oAuth.user}")
-        ]);
-        var options = new HttpRequestOptions
-        {
-            Url = $"{BangumiApi.BaseWebsiteUrl}/oauth/access_token",
-            RequestHttpContent = formData,
-            ThrowOnErrorResponse = false
-        };
-        var response = await api.GetHttpClient().SendAsync(options, "POST");
-        var isFailed = response.StatusCode >= HttpStatusCode.MovedPermanently;
-        try
-        {
-            var stream = new StreamReader(response.Content);
-            var responseBody = await stream.ReadToEndAsync();
-            if (isFailed)
-            {
-                await MakeHtmlResp(responseBody);
-                return;
-            }
-
-            var result = JsonSerializer.Deserialize<OAuthUser>(responseBody, Constants.JsonSerializerOptions)!;
-            result.EffectiveTime = DateTime.Now;
-            await result.GetProfile(api);
-            log.Info($"UserName: {result.NickName}, ProfileUrl: {result.ProfileUrl}");
-            store.Load();
-            store.Set(oAuth.user, result);
-            store.Save();
-        }
-        catch (Exception e)
-        {
-            log.Error(e.Message);
-            await MakeHtmlResp($"Failed to handle bangumi callback: {e.Message}");
-            return;
-        }
-
-        await MakeHtmlResp("<script>window.opener.postMessage('BANGUMI-OAUTH-COMPLETE'); window.close()</script>");
+        var origin = JsonSerializer.Serialize(new Uri(authorization.ServerUrl).GetLeftPart(UriPartial.Authority));
+        await MakeHtmlResp($"授权成功，可以关闭此页面。<script>if(window.opener){{window.opener.postMessage('BANGUMI-OAUTH-COMPLETE',{origin});window.close()}}</script>");
     }
 }
